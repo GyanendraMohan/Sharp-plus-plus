@@ -20,6 +20,7 @@ walking (W), running (R), jumping (J).
 | `notebooks/1_LOEO_comparison_colab.ipynb` | The same notebook for Google Colab (downloads the data with a Kaggle token stored in Colab Secrets). |
 | `notebooks/2_SHARP_protocol_comparison.ipynb` | SHARP's protocol: S1 split in time 60/20/20; tested on the last 20% of S1 and on S2–S7 at stride 30; seeds 0, 1, 2; also 1–4 antenna subsets. |
 | `notebooks/3_ablation.ipynb` | Doppler-ResAT without CBAM and without the BiLSTM layers, under SHARP's protocol (seed 0). Attach notebook 2's output to reuse the full model and SHARP. |
+| `notebooks/4_sensing_rate.ipynb` | Sensing rate vs sensing service: Doppler-ResAT on both LOEO folds at 173, 86.5 and 43.25 packets/s, emulated in the Doppler domain (keep every M-th column, fold the velocity axis). Reports presence, still vs moving, 5-class and per-class recall, and a black-and-white figure. |
 
 Each model keeps its own training recipe:
 
@@ -42,6 +43,20 @@ python build_notebooks.py <output_dir>
 
 `kaggle/kernel-metadata.example.json` shows how a notebook is pushed with the
 Kaggle CLI (`kaggle kernels push -p <folder>`); replace the username and dataset slug.
+
+## Running on your own GPU (e.g. an H100)
+
+The notebooks default to Kaggle's paths. On another machine, three environment variables replace them:
+`INPUT_ROOT` (folder containing the `doppler_traces` sessions, searched recursively), `OUT_DIR` (results)
+and `SESSION_HOURS` (training is saved and stopped after this many hours; Kaggle uses 11.25).
+
+```bash
+pip install "tensorflow[and-cuda]" pandas scikit-learn scipy matplotlib jupyter
+./run_local_gpu.sh notebooks/4_sensing_rate.ipynb /path/to/data /path/to/results
+```
+
+Re-running the same command skips finished runs and continues an unfinished one from its last saved epoch.
+Keep batch size 32, mixed precision and the learning rate unchanged, so results stay comparable with the paper.
 
 ## Results
 

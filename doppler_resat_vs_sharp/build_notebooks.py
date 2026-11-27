@@ -15,19 +15,24 @@ from scipy.special import softmax
 from sklearn.metrics import recall_score, f1_score, confusion_matrix
 
 
+# defaults are Kaggle's; elsewhere set INPUT_ROOT (datasets and earlier results), OUT_DIR and SESSION_HOURS
+INPUT_ROOT = os.environ.get('INPUT_ROOT', '/kaggle/input')
+
+
 def find_root(pattern):
-    hits = glob.glob(f'/kaggle/input/**/{pattern}', recursive=True)
+    hits = glob.glob(f'{INPUT_ROOT}/**/{pattern}', recursive=True)
     return os.path.dirname(os.path.dirname(hits[0])) if hits else None
 
 
 DOPPLER_DIR = find_root('S1a/S1a_E_stream_0.txt')
-OUT = '/kaggle/working/results'
+OUT = os.environ.get('OUT_DIR', '/kaggle/working/results')
 os.makedirs(OUT, exist_ok=True)
 GPUS = tf.config.list_physical_devices('GPU')
 for gpu in GPUS:
     tf.config.experimental.set_memory_growth(gpu, True)
 
 WINDOW, NUM_ANTENNAS, BATCH_SIZE, EPOCHS = 340, 4, 32, 25
+MAX_TRAIN_WINDOWS = None  # cap on training windows per epoch; None = all windows (the paper recipe)
 # each model trains with its own recipe; both are tested on the same windows
 RECIPES = {'Doppler-ResAT': {'stride': 17, 'logits': False},  # ISED configuration, unchanged
            'SHARP': {'stride': 30, 'logits': True}}           # SHARP's CSI_doppler_create_dataset_train.py + CSI_network.py
@@ -164,18 +169,50 @@ def recordings(root, session, classes, ised=False):
     return [(classes.index(n[0]), n) for n in names if n[0] in classes]
 
 
-def load_recording(root, session, name):
-    # (time, 100, antennas), mean-subtracted along time
-    streams = [pickle.load(open(f'{root}/{session}/{session}_{name}_stream_{a}.txt', 'rb')) for a in range(NUM_ANTENNAS)]
+def alias_index(M, n=100):
+    # bin of the n/M-bin grid that each of the n fft-shifted bins folds onto (zero velocity at n // 2)
+    nm = n // M
+    return (np.arange(n) - n // 2 + nm // 2) % nm
+
+
+def fold_matrix(M, n=100):
+    # (n, n): fold n bins onto n/M bins (aliasing at the lower rate), then stretch linearly back to n bins
+    if M == 1:
+        return np.eye(n, dtype=np.float32)
+    nm = n // M
+    F = np.zeros((n, nm), np.float32)
+    F[np.arange(n), alias_index(M, n)] = 1.0
+    src, dst = (np.arange(nm) + 0.5) / nm, (np.arange(n) + 0.5) / n
+    I = np.zeros((nm, n), np.float32)
+    for j, x in enumerate(dst):
+        i = int(np.clip(np.searchsorted(src, x) - 1, 0, nm - 2))
+        w = np.clip((x - src[i]) / (src[i + 1] - src[i]), 0, 1)
+        I[i, j] += 1 - w
+        I[i + 1, j] += w
+    return F @ I
+
+
+def emulate_rate(D, M):
+    # Doppler power at 173 packets/s -> as sensed at 173/M: keep every M-th column, fold the velocity axis,
+    # and hold each column for M packets so that windows keep the same start times and 340 columns
+    if M == 1:
+        return D
+    return np.repeat(D[::M] @ fold_matrix(M, D.shape[1]), M, axis=0)[:len(D)]
+
+
+def load_recording(root, session, name, M=1):
+    # (time, 100, antennas), mean-subtracted along time; M > 1 emulates keeping every M-th packet
+    streams = [emulate_rate(pickle.load(open(f'{root}/{session}/{session}_{name}_stream_{a}.txt', 'rb')), M)
+               for a in range(NUM_ANTENNAS)]
     return np.stack([s - s.mean(axis=0, keepdims=True) for s in streams], axis=-1).astype(np.float16)
 
 
-def load_sessions(root, sessions, classes, ised=False):
+def load_sessions(root, sessions, classes, ised=False, M=1):
     # all recordings in one array, plus (offset, length, label) of each recording
     data, recs, offset = [], [], 0
     for s in sessions:
         for label, name in recordings(root, s, classes, ised):
-            x = load_recording(root, s, name)
+            x = load_recording(root, s, name, M)
             data.append(x)
             recs.append((offset, len(x), label))
             offset += len(x)
@@ -299,7 +336,8 @@ def train_model(name, master, recs, splits, num_classes, seed, resume=None):
     if resume:
         callbacks.append(Resume(f'{OUT}/{resume[0]}', list(callbacks), resume[1], mean, std, state))
     history = model.fit(make_dataset(master, train_idx, mean, std, num_classes, True, name != 'SHARP'),
-                        epochs=EPOCHS, initial_epoch=start, steps_per_epoch=int(np.ceil(len(train_idx) / BATCH_SIZE)),
+                        epochs=EPOCHS, initial_epoch=start,
+                        steps_per_epoch=int(np.ceil(min(len(train_idx), MAX_TRAIN_WINDOWS or len(train_idx)) / BATCH_SIZE)),
                         validation_data=make_dataset(master, val_idx, mean, std, num_classes, False, False),
                         validation_steps=int(np.ceil(len(val_idx) / BATCH_SIZE)), callbacks=callbacks, verbose=2)
     if resume and callbacks[-1].interrupted:
@@ -319,14 +357,14 @@ def predict_recording(model, x, lo, stride, mean, std):
     return model.predict(w, batch_size=4 * BATCH_SIZE, verbose=0).reshape(len(starts), NUM_ANTENNAS, -1)
 
 
-def predict_sets(model, root, sets, classes, lo, stride, mean, std, ised=False):
+def predict_sets(model, root, sets, classes, lo, stride, mean, std, ised=False, M=1):
     # {set: [(outputs, labels) for each recording]}; lo gives the start fraction per set (default 0)
     out = {}
     for name, sessions in sets.items():
         out[name] = []
         for s in sessions:
             for label, rec in recordings(root, s, classes, ised):
-                P = predict_recording(model, load_recording(root, s, rec), lo.get(name, 0), stride, mean, std)
+                P = predict_recording(model, load_recording(root, s, rec, M), lo.get(name, 0), stride, mean, std)
                 out[name].append((P, np.full(len(P), label)))
     return out
 
@@ -334,7 +372,7 @@ def predict_sets(model, root, sets, classes, lo, stride, mean, std, ised=False):
 def find_result(fname):
     # results of earlier sessions can be attached as a Kaggle dataset; they are copied into OUT
     if not os.path.exists(f'{OUT}/{fname}'):
-        hits = glob.glob(f'/kaggle/input/**/{fname}', recursive=True)
+        hits = glob.glob(f'{INPUT_ROOT}/**/{fname}', recursive=True)
         if not hits:
             return None
         shutil.copy(hits[0], OUT)
@@ -521,7 +559,7 @@ display(tables['test_windows'], tables['epochs'])
 
 LOEO_CODE = """
 STRIDE_LOEO_TEST = 17  # ISED test stride
-DEADLINE = time.time() + 11.25 * 3600  # Kaggle stops a run at 12 h; training is saved and stopped before that
+DEADLINE = time.time() + float(os.environ.get('SESSION_HOURS', 11.25)) * 3600  # Kaggle stops a run at 12 h; training is saved and stopped before that
 
 
 def run_loeo(fold, name):
@@ -531,7 +569,7 @@ def run_loeo(fold, name):
         return
     classes = CLASSES[5]
     train_sessions, test_sessions = LOEO[fold]
-    ised = glob.glob(f'/kaggle/input/**/fold_{fold}/model.keras', recursive=True)
+    ised = glob.glob(f'{INPUT_ROOT}/**/fold_{fold}/model.keras', recursive=True)
     if name == 'Doppler-ResAT' and ised:
         tf.keras.backend.clear_session()
         set_policy(name)
@@ -772,7 +810,161 @@ print('Per-class recall (%) on S4, S5, S7')
 display(tables['per_class'][tables['per_class']['Set'].isin(['S4', 'S5', 'S7'])])
 """
 
-ZIP = "!cd /kaggle/working && zip -qr results.zip results"
+# ───────────────────────── Sensing rate (emulated, LOEO) ─────────────────────────
+
+RATE_CONFIG = """
+RATES_M = [1, 2, 4]           # keep every M-th packet: 173, 86.5 and 43.25 packets/s
+SEEDS = [0]                   # run seed 0 first; then [0, 1, 2] (finished runs are skipped)
+FOLDS = [1, 2]
+WINDOW_CAP = 20000            # training windows per epoch; None = all windows (the paper recipe, about 17 h per Fold-2 run)
+BASE_RATE, WAVELENGTH = 173, 0.0576   # packets/s of the dataset; metres at 5.21 GHz
+"""
+
+RATE_CODE = """
+from sklearn.metrics import recall_score
+
+MAX_TRAIN_WINDOWS = WINDOW_CAP
+STRIDE_TEST = 17  # paper's LOEO test stride
+DEADLINE = time.time() + float(os.environ.get('SESSION_HOURS', 11.25)) * 3600  # Kaggle stops a run at 12 h; training is saved and stopped before that
+HELD_OUT = {1: 'bedroom', 2: 'living room'}
+CLASS_NAMES = ['empty', 'sitting', 'walking', 'running', 'jumping']
+classes = CLASSES[5]  # E, L (sitting), W, R, J; J1 and J2 are jumping recordings too
+
+# Check 1: recordings and antennas used per session (the paper's LOEO recordings)
+rows = []
+for s in BEDROOM + ['S6a', 'S6b', 'S7a']:
+    row = {'session': s}
+    for _, name in recordings(DOPPLER_DIR, s, classes, ised=True):
+        row[name] = sum(os.path.exists(f'{DOPPLER_DIR}/{s}/{s}_{name}_stream_{a}.txt') for a in range(NUM_ANTENNAS))
+    rows.append(row)
+print('Antenna files per recording (4 = complete):')
+display(pd.DataFrame(rows).set_index('session').fillna(0).astype(int))
+
+# Check 2: fold split
+for fold in FOLDS:
+    print(f'Fold {fold}: train {LOEO[fold][0]}, test ({HELD_OUT[fold]}) {LOEO[fold][1]}')
+
+# Check 3: zero velocity in the middle bin
+mean_power = np.mean([pickle.load(open(f, 'rb')).mean(axis=0) for f in glob.glob(f'{DOPPLER_DIR}/S1a/S1a_*_stream_0.txt')], axis=0)
+assert abs(int(np.argmax(mean_power)) - 50) <= 1, f'strongest velocity bin is {np.argmax(mean_power)}, not 50: stop'
+print('Strongest velocity bin on average:', int(np.argmax(mean_power)))
+
+# Check 4: aliasing. A tone at +30 bins appears at -20 bins at M = 2 and at +5 bins at M = 4; power is kept
+assert alias_index(2)[50 + 30] - 25 == -20 and alias_index(4)[50 + 30] - 12 == 5
+tone = np.zeros(100, np.float32)
+tone[80] = 1
+assert int(np.argmax(tone @ fold_matrix(2))) in (10, 11)  # -20 original bins = -40 stretched bins
+assert np.allclose(fold_matrix(1), np.eye(100))
+print('Aliasing unit test passed')
+
+
+def run_rate(fold, M, seed):
+    # Doppler-ResAT on one LOEO fold at sensing rate 173/M; same model, recipe and windows as notebook 1
+    tag = f'rate_M{M}_fold{fold}_seed{seed}'
+    if find_result(f'{tag}.pkl'):
+        return
+    t0 = time.time()
+    train_sessions, test_sessions = LOEO[fold]
+    master, recs = load_sessions(DOPPLER_DIR, train_sessions, classes, ised=True, M=M)
+    trained = train_model('Doppler-ResAT', master, recs, [(0, 0.75), (0.75, 1)], len(classes), seed,
+                          resume=(f'{tag}.resume.pkl', DEADLINE))
+    del master
+    if trained is None:
+        print(f'{tag}: not finished in this session. Run the notebook again with this output attached.')
+        return
+    model, mean, std, epoch = trained
+    probs = predict_sets(model, DOPPLER_DIR, {'test': test_sessions}, classes, {}, STRIDE_TEST, mean, std,
+                         ised=True, M=M)['test']
+    save_result(f'{tag}.pkl', {'fold': fold, 'M': M, 'seed': seed, 'probs': probs, 'epoch': epoch,
+                               'window_cap': MAX_TRAIN_WINDOWS, 'minutes_last_session': round((time.time() - t0) / 60, 1)})
+
+
+def fused_labels(streams):
+    # 4-antenna probability average and 11-window smoothing, as in evaluate(); returns (y_true, y_pred)
+    y = np.concatenate([labels for _, labels in streams])
+    fused = [P.mean(axis=1) for P, _ in streams]
+    fused = [smooth(np.concatenate(fused))] if SMOOTH_ACROSS_RECORDINGS else [smooth(f) for f in fused]
+    return y, np.concatenate(fused).argmax(axis=1)
+
+
+def tier_metrics(y, p):
+    # recall (%) per sensing service; 'still vs moving' counts a window predicted as empty as wrong
+    E, L, moving = 0, 1, [2, 3, 4]
+    rec = recall_score(y, p, labels=range(5), average=None, zero_division=0) * 100
+    occupied = y != E
+    still = np.mean(p[y == L] == L)
+    move = np.mean(np.isin(p[np.isin(y, moving)], moving))
+    return {'presence_bal_acc': 50 * (np.mean(p[~occupied] == E) + np.mean(p[occupied] != E)),
+            'empty_recall': rec[E],
+            'still_vs_moving_bal_acc': 50 * (still + move),
+            'macro_recall_5class': rec.mean(),
+            **{f'recall_{c}': r for c, r in zip(CLASS_NAMES, rec)},
+            'n_windows': len(y)}
+"""
+
+RATE_RUN = """
+for seed in SEEDS:
+    for fold in FOLDS:
+        for M in RATES_M:
+            run_rate(fold, M, seed)
+"""
+
+RATE_REPORT = """
+import matplotlib.pyplot as plt
+
+rows = []
+for seed in SEEDS:
+    for fold in FOLDS:
+        for M in RATES_M:
+            r = find_result(f'rate_M{M}_fold{fold}_seed{seed}.pkl')
+            if r is None:
+                continue
+            y, p = fused_labels(r['probs'])
+            np.save(f'{OUT}/confusion_f{fold}_M{M}_s{seed}.npy', confusion_matrix(y, p, labels=range(5)))
+            rows.append({'fold': fold, 'held_out': HELD_OUT[fold], 'M': M, 'rate_pps': round(BASE_RATE / M, 2),
+                         'max_speed_mps': round(WAVELENGTH * BASE_RATE / M / 4, 2), 'seed': seed,
+                         'best_epoch': r['epoch'], 'window_cap': r['window_cap'] or 'none',
+                         **{k: round(float(v), 2) for k, v in tier_metrics(y, p).items()}})
+res = pd.DataFrame(rows)
+res.to_csv(f'{OUT}/results_exp1.csv', index=False)
+print('All runs (recall in %):')
+display(res)
+
+metrics = ['presence_bal_acc', 'still_vs_moving_bal_acc', 'macro_recall_5class', 'recall_running', 'recall_jumping']
+by_fold = res.groupby(['fold', 'held_out', 'rate_pps'])[metrics].agg(['mean', 'std']).round(2)
+by_fold.to_csv(f'{OUT}/summary_by_fold_exp1.csv')
+print('Mean and std over seeds, per fold and rate (%):')
+display(by_fold)
+summary = res.groupby('rate_pps')[metrics].mean().round(2).sort_index(ascending=False)
+summary.to_csv(f'{OUT}/summary_exp1.csv')
+print('Mean over folds and seeds, per rate (%):')
+display(summary)
+
+# 173 packets/s against the paper's single-seed LOEO re-run (notebook 1, no window cap)
+PAPER_LOEO = {1: 80.39, 2: 96.24}
+check = res[(res.M == 1) & (res.seed == 0)][['fold', 'held_out', 'macro_recall_5class', 'window_cap']]
+display(check.assign(paper=check.fold.map(PAPER_LOEO), difference=lambda d: (d.macro_recall_5class - d.paper).round(2)))
+
+# Figure: recall against sensing rate, black and white, one column wide
+plt.rcParams.update({'font.family': 'serif', 'font.size': 9})
+fig, ax = plt.subplots(figsize=(3.4, 2.4))
+styles = {'presence_bal_acc': ('Presence', 'o-'), 'still_vs_moving_bal_acc': ('Still vs moving', 's--'),
+          'macro_recall_5class': ('Five activities', '^-.'), 'recall_running': ('Running', 'd:')}
+for col, (label, style) in styles.items():
+    ax.plot(summary.index, summary[col], style, color='black', label=label, ms=4, lw=1)
+ax.set_xscale('log')
+ax.set_xticks(sorted(summary.index), [f'{r:g}' for r in sorted(summary.index)])
+ax.minorticks_off()
+ax.set(xlabel='Sensing rate (packets/s)', ylabel='Recall in unseen rooms (%)', ylim=(0, 102))
+ax.grid(alpha=0.3, lw=0.5)
+ax.legend(frameon=False, fontsize=7)
+fig.tight_layout()
+fig.savefig(f'{OUT}/rate_vs_service.pdf')
+fig.savefig(f'{OUT}/rate_vs_service.png', dpi=300)
+plt.show()
+"""
+
+ZIP = "!cd {os.path.dirname(OUT)} && zip -qr results.zip {os.path.basename(OUT)}"
 
 # ─────────────────────────────── notebooks ───────────────────────────────
 
@@ -805,6 +997,16 @@ Both models, each with its own training recipe, are trained on the same S1 time 
 Two Doppler-ResAT variants, each with one layer removed (CBAM, or the two BiLSTM layers, replaced by global average pooling), are trained with the full model's recipe on the same S1 time split (60% train, 20% validation) and tested on the same windows as notebook 2: the last 20% of S1, and S2–S7 at stride 30. Seed 0. Attach the output of `2_SHARP_protocol_comparison` so the full model and SHARP (seed 0) are reused instead of retrained. Input: the `doppler_traces` dataset.""")),
         ("code", ABL_CONFIG), *shared(), ("code", ABL_MODELS), ("markdown", "## Train and test"), ("code", ABL_RUN),
         ("markdown", "## Results"), ("code", ABL_REPORT), ("code", ZIP)],
+    '4_sensing_rate.ipynb': [
+        ("markdown", intro("# Sensing rate vs sensing service: Doppler-ResAT on the LOEO folds at 173, 86.5 and 43.25 packets/s", """
+Lower sensing rates are **emulated** in the Doppler domain, since the input is Doppler, not CSI. For M = 1, 2, 4, every M-th Doppler column is kept, and the 100 fft-shifted velocity bins are folded onto 100/M bins (power above the new unambiguous speed aliases back), then stretched back to 100 bins. Each kept column is held for M packets, so every rate is tested on windows with the same start times and the input stays 340 × 100. The emulation runs before the per-bin time-mean subtraction, exactly where packet dropping would act. It approximates true packet dropping and ignores the longer time each Doppler estimate spans at a lower rate.
+
+Everything else is notebook 1's Doppler-ResAT recipe and LOEO folds, unchanged: Fold 1 trains on S6a, S6b, S7a and tests on the bedroom; Fold 2 trains on the nine bedroom sessions plus S7a and tests on the living room. 75/25 time split, per-bin normalisation from training windows only, focal loss, AdamW, early stopping on validation loss with the best epoch restored, 4-antenna probability fusion and 11-window smoothing, test stride 17. Classes E, L (sitting), W, R, J, with the paper's recordings (J1 and J2 are jumping). At M = 1 the input is identical to notebook 1.
+
+`WINDOW_CAP` limits the training windows per epoch (None = the paper recipe, about 17 h per Fold-2 run on a T4); the cap used is recorded in every result. Training state is saved every epoch, so runs continue across sessions. Input: the `doppler_traces` dataset.""")),
+        ("code", RATE_CONFIG), *shared(), ("markdown", "## Checks, rate emulation and metrics"), ("code", RATE_CODE),
+        ("markdown", "## Train and test"), ("code", RATE_RUN),
+        ("markdown", "## Results"), ("code", RATE_REPORT), ("code", ZIP)],
 }
 
 for fname, cells in NOTEBOOKS.items():
